@@ -1,67 +1,133 @@
 import unittest
-from datetime import timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from src.main import YouTubeSearchPlugin
+from wox_plugin import ActionContext, Context, PluginInitParams, Query
+
+from src.main import (
+    QuotaExceededError,
+    YouTubeSearchPlugin,
+    YouTubeUnofficialSearcher,
+)
 
 
-class TestYouTubeSearchPlugin(unittest.TestCase):
-    def setUp(self):
-        self.plugin = YouTubeSearchPlugin()
-        # Manually set the API key for testing
-        self.plugin.youtube_api_key = "test_api_key"
+SAMPLE_INNERTUBE_RESPONSE = {
+    "contents": {
+        "twoColumnSearchResultsRenderer": {
+            "primaryContents": {
+                "sectionListRenderer": {
+                    "contents": [
+                        {
+                            "itemSectionRenderer": {
+                                "contents": [
+                                    {
+                                        "videoRenderer": {
+                                            "videoId": "abc123XYZ00",
+                                            "title": {"runs": [{"text": "Python Async Tutorial"}]},
+                                            "ownerText": {"runs": [{"text": "Dev Channel"}]},
+                                            "viewCountText": {"simpleText": "123,456 views"},
+                                            "lengthText": {"simpleText": "12:34"},
+                                            "publishedTimeText": {"simpleText": "2 weeks ago"},
+                                            "descriptionSnippet": {"runs": [{"text": "Learn asyncio quickly"}]},
+                                            "thumbnail": {
+                                                "thumbnails": [{"url": "https://i.ytimg.com/vi/abc123XYZ00/hqdefault.jpg"}]
+                                            },
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+    }
+}
 
-    def test_parse_duration_iso8601(self):
-        """Test ISO 8601 duration parsing"""
-        # Test PT1H2M30S (1 hour, 2 minutes, 30 seconds)
-        result = self.plugin._parse_duration_iso8601("PT1H2M30S")
-        expected = timedelta(hours=1, minutes=2, seconds=30)
-        self.assertEqual(result, expected)
 
-        # Test PT5M10S (5 minutes, 10 seconds)
-        result = self.plugin._parse_duration_iso8601("PT5M10S")
-        expected = timedelta(minutes=5, seconds=10)
-        self.assertEqual(result, expected)
+class TestYouTubeSearchPlugin(unittest.IsolatedAsyncioTestCase):
+    async def _init_plugin(self, api_key: str = "", search_mode: str = "auto") -> YouTubeSearchPlugin:
+        plugin = YouTubeSearchPlugin()
+        api = MagicMock()
+        api.notify = AsyncMock()
+        api.log = AsyncMock()
 
-        # Test PT45S (45 seconds)
-        result = self.plugin._parse_duration_iso8601("PT45S")
-        expected = timedelta(seconds=45)
-        self.assertEqual(result, expected)
+        async def fake_get_setting(_ctx: Context, key: str) -> str:
+            if key == "youtube_api_key":
+                return api_key
+            if key == "search_mode":
+                return search_mode
+            return ""
 
-    def test_format_duration(self):
-        """Test duration formatting"""
-        # Test 1 hour, 2 minutes, 30 seconds
-        duration = timedelta(hours=1, minutes=2, seconds=30)
-        formatted = self.plugin._format_duration(duration)
-        self.assertEqual(formatted, "1:02:30")
+        api.get_setting = AsyncMock(side_effect=fake_get_setting)
+        await plugin.init(Context.new(), PluginInitParams(api=api, plugin_directory="/tmp"))
+        return plugin
 
-        # Test 5 minutes, 10 seconds
-        duration = timedelta(minutes=5, seconds=10)
-        formatted = self.plugin._format_duration(duration)
-        self.assertEqual(formatted, "5:10")
+    async def test_min_query_length_blocks_short_queries(self) -> None:
+        plugin = await self._init_plugin(api_key="", search_mode="auto")
+        query = MagicMock(spec=Query)
+        query.search = "a"
 
-        # Test 45 seconds
-        duration = timedelta(seconds=45)
-        formatted = self.plugin._format_duration(duration)
-        self.assertEqual(formatted, "0:45")
+        with patch.object(plugin.unofficial_searcher, "search", new_callable=AsyncMock) as mock_search:
+            results = await plugin.query(Context.new(), query)
+            mock_search.assert_not_awaited()
 
-    def test_format_number_human_readable(self):
-        """Test number formatting for human readability"""
-        # Test thousands
-        self.assertEqual(self.plugin._format_number_human_readable(1500), "1.5K")
-        self.assertEqual(self.plugin._format_number_human_readable(2500000), "2.5M")
-        self.assertEqual(self.plugin._format_number_human_readable(500), "500")
-        self.assertEqual(self.plugin._format_number_human_readable(0), "0")
+        self.assertEqual(len(results), 1)
+        self.assertIn("at least 2 characters", results[0].title)
 
-    def test_build_search_params(self):
-        """Test search parameter building"""
-        params = self.plugin._build_search_params("python tutorial", "video", "relevance", 10)
+    async def test_keyless_unofficial_search_and_wox_0_0_97_actions(self) -> None:
+        plugin = await self._init_plugin(api_key="", search_mode="auto")
+        parsed_videos = YouTubeUnofficialSearcher.parse_search_data(SAMPLE_INNERTUBE_RESPONSE, max_results=8)
+        self.assertEqual(len(parsed_videos), 1)
+        self.assertEqual(parsed_videos[0]["video_id"], "abc123XYZ00")
 
-        self.assertEqual(params["q"], "python tutorial")
-        self.assertEqual(params["part"], "snippet")
-        self.assertEqual(params["type"], "video")
-        self.assertEqual(params["order"], "relevance")
-        self.assertEqual(params["maxResults"], "10")
-        self.assertEqual(params["key"], "test_api_key")  # Test API key
+        query = MagicMock(spec=Query)
+        query.search = "python async"
+
+        with patch.object(plugin.unofficial_searcher, "search", new_callable=AsyncMock, return_value=parsed_videos) as mock_search:
+            results = await plugin.query(Context.new(), query)
+            # Second identical query should hit TTL cache and not call network again
+            cached_results = await plugin.query(Context.new(), query)
+            mock_search.assert_awaited_once()
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(cached_results), 1)
+        result = results[0]
+        self.assertEqual(result.title, "Python Async Tutorial")
+        self.assertEqual(len(result.actions), 3)
+        expected_url = "https://www.youtube.com/watch?v=abc123XYZ00"
+        self.assertEqual(result.actions[0].context_data["url"], expected_url)
+        self.assertEqual(result.actions[2].context_data["video_id"], "abc123XYZ00")
+
+        ctx = Context.new()
+        action_ctx = ActionContext(result_id="", result_action_id="", context_data=result.actions[0].context_data)
+        with patch("src.main.webbrowser.open") as mock_open:
+            await plugin.open_in_browser_action(ctx, action_ctx)
+            mock_open.assert_called_once_with(expected_url)
+
+    async def test_data_api_quota_exceeded_falls_back_to_keyless_search(self) -> None:
+        plugin = await self._init_plugin(api_key="fake-api-key", search_mode="auto")
+        parsed_videos = YouTubeUnofficialSearcher.parse_search_data(SAMPLE_INNERTUBE_RESPONSE, max_results=8)
+
+        query = MagicMock(spec=Query)
+        query.search = "python"
+
+        with (
+            patch.object(plugin, "_search_youtube_data_api", new_callable=AsyncMock, side_effect=QuotaExceededError("quotaExceeded")) as mock_api,
+            patch.object(plugin.unofficial_searcher, "search", new_callable=AsyncMock, return_value=parsed_videos) as mock_unofficial,
+        ):
+            results = await plugin.query(Context.new(), query)
+            mock_api.assert_awaited_once()
+            mock_unofficial.assert_awaited_once()
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].title, "Python Async Tutorial")
+        # Circuit breaker should now disable Data API for subsequent queries
+        self.assertGreater(plugin._data_api_disabled_until, 0.0)
+
+    def test_extract_yt_initial_data_html_fallback(self) -> None:
+        html = '<script>var ytInitialData = {"contents": {"ok": true}};</script>'
+        extracted = YouTubeUnofficialSearcher.extract_yt_initial_data(html)
+        self.assertEqual(extracted, {"contents": {"ok": True}})
 
 
 if __name__ == "__main__":

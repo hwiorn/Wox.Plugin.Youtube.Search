@@ -7,9 +7,9 @@
     "video"
   ],
   "Name": "YouTube Search",
-  "Description": "Search YouTube videos using YouTube Data API",
+  "Description": "Search YouTube videos directly from Wox (works without API key via unofficial InnerTube search, with optional YouTube Data API v3 support and quota protection)",
   "Author": "Tim Lee <hwiorn@gmail.com>",
-  "Version": "0.1.0",
+  "Version": "0.2.0",
   "MinWoxVersion": "2.0.0",
   "Runtime": "python",
   "Website": "https://github.com/hwiorn/Wox.Plugin.Youtube.Search",
@@ -21,6 +21,12 @@
     "darwin"
   ],
   "Features": [
+    {
+      "Name": "debounce",
+      "Params": {
+        "intervalMs": "700"
+      }
+    },
     {
       "Name": "resultPreviewWidthRatio",
       "Params": {
@@ -34,9 +40,23 @@
       "Value": {
         "Key": "youtube_api_key",
         "DefaultValue": "",
-        "Label": "YouTube Data API Key",
+        "Label": "YouTube Data API Key (Optional)",
         "MaxLines": 1,
-        "Tooltip": "Your YouTube Data API key from Google Cloud Console. Get it from: https://console.cloud.google.com/apis/credentials",
+        "Tooltip": "Optional YouTube Data API v3 key. Leave empty to search without an API key (recommended to avoid daily quota limits).",
+        "Style": {
+          "PaddingRight": 10,
+          "Width": 500
+        }
+      }
+    },
+    {
+      "Type": "textbox",
+      "Value": {
+        "Key": "search_mode",
+        "DefaultValue": "auto",
+        "Label": "Search Mode (auto / unofficial / data_api)",
+        "MaxLines": 1,
+        "Tooltip": "auto: uses unofficial keyless search when no API key is set, or Data API with automatic fallback on quota exceeded. unofficial: always keyless. data_api: always YouTube Data API v3.",
         "Style": {
           "PaddingRight": 10,
           "Width": 500

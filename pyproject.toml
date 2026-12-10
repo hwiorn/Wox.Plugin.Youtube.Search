@@ -1,11 +1,11 @@
 [project]
 name = "youtube_search"
-version = "0.1.0"
-description = "Searching YouTube videos using YouTube Data API"
+version = "0.2.0"
+description = "Search YouTube videos directly from Wox with or without a YouTube Data API key"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "wox-plugin==0.0.48",
+    "wox-plugin==0.0.97",
     "httpx>=0.27.0"
 ]
 

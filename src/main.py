@@ -1,6 +1,12 @@
+from collections import OrderedDict
+from datetime import datetime
 import json
-from datetime import timedelta
-from typing import Dict, List, Optional
+import platform
+import re
+import subprocess
+import time
+from typing import Any, Dict, List, Optional, Tuple
+import webbrowser
 
 import httpx
 from wox_plugin import (
@@ -18,129 +24,383 @@ from wox_plugin import (
     WoxPreviewType,
 )
 
+# Constants inspired by youtube-unofficial (https://github.com/Tatsh/youtube-unofficial)
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+INNERTUBE_SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+YOUTUBE_WEB_SEARCH_URL = "https://www.youtube.com/results"
+YOUTUBE_VIDEO_FILTER_PARAM = "EgIQAQ%3D%3D"  # Filter results to videos only
+INNERTUBE_CLIENT_CONTEXT = {
+    "client": {
+        "clientName": "WEB",
+        "clientVersion": "2.20250101.00.00",
+        "hl": "ko",
+        "gl": "KR",
+    }
+}
+
+# Quota protection & throttling defaults
+MIN_QUERY_LENGTH = 2
+CACHE_TTL_SECONDS = 300.0
+CACHE_MAX_SIZE = 64
+DATA_API_MIN_INTERVAL_SECONDS = 1.5
+UNOFFICIAL_MIN_INTERVAL_SECONDS = 0.5
+DATA_API_QUOTA_COOLDOWN_SECONDS = 3600.0
+DEFAULT_MAX_RESULTS = 8
+
+
+class QuotaExceededError(Exception):
+    """Raised when YouTube Data API v3 quota or rate limit is exceeded."""
+
+
+class YouTubeUnofficialSearcher:
+    """Keyless YouTube video search referencing youtube-unofficial's InnerTube/ytInitialData patterns."""
+
+    def __init__(self, timeout: float = 10.0) -> None:
+        self.timeout = timeout
+
+    @staticmethod
+    def _extract_runs_text(obj: Any) -> str:
+        """Extract concatenated text from YouTube renderer `runs` or `simpleText`."""
+        if not isinstance(obj, dict):
+            return ""
+        if "simpleText" in obj and isinstance(obj["simpleText"], str):
+            return obj["simpleText"].strip()
+        runs = obj.get("runs")
+        if isinstance(runs, list):
+            return "".join(str(part.get("text", "")) for part in runs if isinstance(part, dict)).strip()
+        return ""
+
+    @classmethod
+    def parse_search_data(cls, data: Dict[str, Any], max_results: int) -> List[Dict[str, str]]:
+        """Parse videoRenderer entries from InnerTube JSON or ytInitialData."""
+        sections = (
+            data.get("contents", {})
+            .get("twoColumnSearchResultsRenderer", {})
+            .get("primaryContents", {})
+            .get("sectionListRenderer", {})
+            .get("contents", [])
+        )
+        videos: List[Dict[str, str]] = []
+        seen_ids: set[str] = set()
+
+        for section in sections:
+            if not isinstance(section, dict):
+                continue
+            items = section.get("itemSectionRenderer", {}).get("contents", [])
+            if not isinstance(items, list):
+                continue
+
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                renderer = item.get("videoRenderer")
+                if not isinstance(renderer, dict):
+                    continue
+
+                video_id = str(renderer.get("videoId", "")).strip()
+                if not video_id or video_id in seen_ids:
+                    continue
+                seen_ids.add(video_id)
+
+                title = cls._extract_runs_text(renderer.get("title")) or "Untitled"
+                channel = cls._extract_runs_text(renderer.get("ownerText")) or cls._extract_runs_text(renderer.get("longBylineText"))
+                views = cls._extract_runs_text(renderer.get("viewCountText")) or cls._extract_runs_text(renderer.get("shortViewCountText"))
+                duration = cls._extract_runs_text(renderer.get("lengthText"))
+                published = cls._extract_runs_text(renderer.get("publishedTimeText"))
+
+                description = cls._extract_runs_text(renderer.get("descriptionSnippet"))
+                if not description:
+                    detailed = renderer.get("detailedMetadataSnippets", [])
+                    if isinstance(detailed, list) and detailed:
+                        description = cls._extract_runs_text(detailed[0].get("snippetText"))
+
+                thumbnails = renderer.get("thumbnail", {}).get("thumbnails", [])
+                thumbnail_url = ""
+                if isinstance(thumbnails, list) and thumbnails:
+                    last_thumb = thumbnails[-1]
+                    if isinstance(last_thumb, dict):
+                        thumbnail_url = str(last_thumb.get("url", ""))
+
+                videos.append(
+                    {
+                        "video_id": video_id,
+                        "title": title,
+                        "channel": channel,
+                        "views": views,
+                        "duration": duration,
+                        "published": published,
+                        "description": description,
+                        "thumbnail": thumbnail_url,
+                        "source": "unofficial",
+                    }
+                )
+                if len(videos) >= max_results:
+                    return videos
+
+        return videos
+
+    @staticmethod
+    def extract_yt_initial_data(html: str) -> Optional[Dict[str, Any]]:
+        """Extract `ytInitialData` JSON blob from YouTube search HTML."""
+        patterns = (
+            r"var\s+ytInitialData\s*=\s*(\{.*?\});\s*</script>",
+            r"window\[[\"']ytInitialData[\"']\]\s*=\s*(\{.*?\});",
+        )
+        for pattern in patterns:
+            match = re.search(pattern, html, re.DOTALL)
+            if match:
+                try:
+                    parsed = json.loads(match.group(1))
+                    if isinstance(parsed, dict):
+                        return parsed
+                except json.JSONDecodeError:
+                    continue
+        return None
+
+    async def search(self, query: str, max_results: int = DEFAULT_MAX_RESULTS) -> List[Dict[str, str]]:
+        """Search YouTube without an API key using InnerTube with HTML ytInitialData fallback."""
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Origin": "https://www.youtube.com",
+            "Referer": "https://www.youtube.com/",
+            "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+        }
+
+        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+            # 1) Primary: InnerTube /youtubei/v1/search
+            try:
+                payload = {
+                    "context": INNERTUBE_CLIENT_CONTEXT,
+                    "query": query,
+                    "params": YOUTUBE_VIDEO_FILTER_PARAM,
+                }
+                response = await client.post(
+                    INNERTUBE_SEARCH_URL,
+                    json=payload,
+                    headers={**headers, "Content-Type": "application/json"},
+                )
+                response.raise_for_status()
+                videos = self.parse_search_data(response.json(), max_results)
+                if videos:
+                    return videos
+            except (httpx.HTTPError, ValueError):
+                pass
+
+            # 2) Fallback: YouTube web search HTML + ytInitialData
+            web_response = await client.get(
+                YOUTUBE_WEB_SEARCH_URL,
+                params={"search_query": query, "sp": YOUTUBE_VIDEO_FILTER_PARAM},
+                headers=headers,
+            )
+            web_response.raise_for_status()
+            initial_data = self.extract_yt_initial_data(web_response.text)
+            if not initial_data:
+                return []
+            return self.parse_search_data(initial_data, max_results)
+
 
 class YouTubeSearchPlugin(Plugin):
     api: PublicAPI
-    youtube_api_key: str
+    api_key: str
+    search_mode: str
     max_results: int
-    http_client: httpx.AsyncClient
+    unofficial_searcher: YouTubeUnofficialSearcher
+    _cache: "OrderedDict[str, Tuple[float, List[Dict[str, str]]]]"
+    _last_data_api_request_at: float
+    _last_unofficial_request_at: float
+    _data_api_disabled_until: float
 
     async def init(self, ctx: Context, init_params: PluginInitParams) -> None:
         self.api = init_params.api
-        self.max_results = 10
-        self.http_client = httpx.AsyncClient(timeout=10.0)
+        self.api_key = ""
+        self.search_mode = "auto"
+        self.max_results = DEFAULT_MAX_RESULTS
+        self.unofficial_searcher = YouTubeUnofficialSearcher(timeout=10.0)
+        self._cache = OrderedDict()
+        self._last_data_api_request_at = 0.0
+        self._last_unofficial_request_at = 0.0
+        self._data_api_disabled_until = 0.0
 
-        # Load YouTube API key from settings
+        # Load YouTube API key from settings (optional)
         try:
-            self.youtube_api_key = await self.api.get_setting(ctx, "youtube_api_key")
+            api_key = await self.api.get_setting(ctx, "youtube_api_key")
+            self.api_key = api_key.strip() if api_key else ""
         except Exception:
-            self.youtube_api_key = ""
+            self.api_key = ""
 
-    def _parse_duration_iso8601(self, duration_str: str) -> Optional[timedelta]:
-        """Parse ISO 8601 duration format (PT1H2M30S)"""
-        if not duration_str or not duration_str.startswith("PT"):
+        # Load search mode from settings
+        try:
+            mode = await self.api.get_setting(ctx, "search_mode")
+            normalized = mode.strip().lower() if mode else "auto"
+            if normalized in {"auto", "unofficial", "data_api"}:
+                self.search_mode = normalized
+        except Exception:
+            self.search_mode = "auto"
+
+    def _get_cached_results(self, normalized_query: str) -> Optional[List[Dict[str, str]]]:
+        """Return cached video list if still within TTL."""
+        entry = self._cache.get(normalized_query)
+        if not entry:
             return None
+        cached_at, items = entry
+        if time.monotonic() - cached_at > CACHE_TTL_SECONDS:
+            self._cache.pop(normalized_query, None)
+            return None
+        self._cache.move_to_end(normalized_query)
+        return items
 
-        # Remove PT prefix
-        duration_str = duration_str[2:]
+    def _set_cached_results(self, normalized_query: str, items: List[Dict[str, str]]) -> None:
+        """Store search results in bounded LRU TTL cache."""
+        self._cache[normalized_query] = (time.monotonic(), items)
+        self._cache.move_to_end(normalized_query)
+        while len(self._cache) > CACHE_MAX_SIZE:
+            self._cache.popitem(last=False)
 
-        hours = 0
-        minutes = 0
-        seconds = 0
+    def _format_duration(self, duration: str) -> str:
+        """Convert ISO 8601 duration (PT1H2M10S) to readable format (1:02:10)."""
+        if not duration:
+            return ""
 
-        # Parse hours
-        if "H" in duration_str:
-            parts = duration_str.split("H")
-            hours = int(parts[0])
-            duration_str = parts[1] if len(parts) > 1 else ""
+        match = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", duration)
+        if not match:
+            return duration
 
-        # Parse minutes
-        if "M" in duration_str:
-            parts = duration_str.split("M")
-            minutes = int(parts[0])
-            duration_str = parts[1] if len(parts) > 1 else ""
+        hours, minutes, seconds = match.groups()
+        hours_int = int(hours) if hours else 0
+        minutes_int = int(minutes) if minutes else 0
+        seconds_int = int(seconds) if seconds else 0
 
-        # Parse seconds
-        if "S" in duration_str:
-            parts = duration_str.split("S")
-            if parts[0]:
-                seconds = int(parts[0])
+        if hours_int > 0:
+            return f"{hours_int}:{minutes_int:02d}:{seconds_int:02d}"
+        return f"{minutes_int}:{seconds_int:02d}"
 
-        return timedelta(hours=hours, minutes=minutes, seconds=seconds)
+    def _format_view_count(self, view_count: str) -> str:
+        """Format view count to readable format (e.g., 1.2M views)."""
+        try:
+            count = int(view_count)
+            if count >= 1_000_000_000:
+                return f"{count / 1_000_000_000:.1f}B views"
+            if count >= 1_000_000:
+                return f"{count / 1_000_000:.1f}M views"
+            if count >= 1_000:
+                return f"{count / 1_000:.1f}K views"
+            return f"{count} views"
+        except (ValueError, TypeError):
+            return view_count
 
-    def _format_duration(self, duration: timedelta) -> str:
-        """Format duration as human-readable string"""
-        total_seconds = int(duration.total_seconds())
-        hours = total_seconds // 3600
-        minutes = (total_seconds % 3600) // 60
-        seconds = total_seconds % 60
+    def _format_date(self, published_at: str) -> str:
+        """Format ISO 8601 date to YYYY-MM-DD."""
+        if not published_at:
+            return ""
+        try:
+            dt = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
+            return dt.strftime("%Y-%m-%d")
+        except Exception:
+            return published_at[:10] if len(published_at) >= 10 else published_at
 
-        if hours > 0:
-            return f"{hours}:{minutes:02d}:{seconds:02d}"
-        else:
-            return f"{minutes}:{seconds:02d}"
-
-    def _format_number_human_readable(self, num: int) -> str:
-        """Format large numbers in human readable format"""
-        if num >= 1000000:
-            return f"{num / 1000000:.1f}M".rstrip("0").rstrip(".")
-        elif num >= 1000:
-            return f"{num / 1000:.1f}K".rstrip("0").rstrip(".")
-        else:
-            return str(num)
-
-    def _build_search_params(self, query: str, search_type: str, order: str, max_results: int) -> Dict[str, str]:
-        """Build search parameters for YouTube API"""
-        params = {
-            "q": query,
+    async def _search_youtube_data_api(self, query: str) -> List[Dict[str, str]]:
+        """Search YouTube using YouTube Data API v3 with quota error detection."""
+        search_url = "https://www.googleapis.com/youtube/v3/search"
+        search_params: Dict[str, Any] = {
             "part": "snippet",
-            "type": search_type,
-            "order": order,
-            "maxResults": str(max_results),
-            "key": self.youtube_api_key,
+            "q": query,
+            "type": "video",
+            "maxResults": self.max_results,
+            "key": self.api_key,
         }
-        return params
 
-    async def open_in_browser_action(self, ctx: ActionContext) -> None:
-        """Open YouTube video/playlist/channel in browser"""
-        data = json.loads(ctx.context_data)
-        url = data.get("url", "")
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(search_url, params=search_params)
 
+            if response.status_code in (403, 429):
+                error_detail = ""
+                try:
+                    err_json = response.json()
+                    error_detail = err_json.get("error", {}).get("message", "")
+                except ValueError:
+                    error_detail = response.text
+                raise QuotaExceededError(error_detail or f"HTTP {response.status_code}")
+
+            response.raise_for_status()
+            search_data = response.json()
+            items = search_data.get("items", [])
+            if not items:
+                return []
+
+            video_ids = [item["id"]["videoId"] for item in items if "id" in item and "videoId" in item["id"]]
+            if not video_ids:
+                return []
+
+            video_details: Dict[str, Any] = {}
+            try:
+                videos_url = "https://www.googleapis.com/youtube/v3/videos"
+                videos_params = {
+                    "part": "contentDetails,statistics",
+                    "id": ",".join(video_ids),
+                    "key": self.api_key,
+                }
+                videos_response = await client.get(videos_url, params=videos_params)
+                if videos_response.status_code == 200:
+                    for v_item in videos_response.json().get("items", []):
+                        video_details[v_item["id"]] = v_item
+            except httpx.HTTPError:
+                pass
+
+            results: List[Dict[str, str]] = []
+            for item in items:
+                video_id = item.get("id", {}).get("videoId", "")
+                if not video_id:
+                    continue
+
+                snippet = item.get("snippet", {})
+                details = video_details.get(video_id, {})
+                content_details = details.get("contentDetails", {})
+                statistics = details.get("statistics", {})
+
+                thumbnails = snippet.get("thumbnails", {})
+                thumbnail_url = (
+                    thumbnails.get("high", {}).get("url")
+                    or thumbnails.get("medium", {}).get("url")
+                    or thumbnails.get("default", {}).get("url", "")
+                )
+
+                results.append(
+                    {
+                        "video_id": video_id,
+                        "title": snippet.get("title", "Untitled"),
+                        "channel": snippet.get("channelTitle", ""),
+                        "views": self._format_view_count(statistics.get("viewCount", "")),
+                        "duration": self._format_duration(content_details.get("duration", "")),
+                        "published": self._format_date(snippet.get("publishedAt", "")),
+                        "description": snippet.get("description", ""),
+                        "thumbnail": thumbnail_url,
+                        "source": "data_api",
+                    }
+                )
+            return results
+
+    async def open_in_browser_action(self, ctx: Context, action_context: ActionContext) -> None:
+        """Open the YouTube video in default browser."""
+        url = action_context.context_data.get("url", "")
         if not url:
-            await self.api.notify(Context.new(), "Error: No URL found")
+            await self.api.notify(ctx, "Error: Missing video URL")
             return
 
         try:
-            import subprocess
-            import platform
-
-            system = platform.system()
-            if system == "Darwin":  # macOS
-                subprocess.Popen(["open", url])
-            elif system == "Linux":
-                subprocess.Popen(["xdg-open", url])
-            elif system == "Windows":
-                subprocess.Popen(["start", url], shell=True)
-
-            await self.api.notify(Context.new(), f"Opening: {url}")
+            webbrowser.open(url)
         except Exception as e:
-            await self.api.notify(Context.new(), f"Error opening URL: {str(e)}")
+            await self.api.notify(ctx, f"Error opening video: {str(e)}")
 
-    async def copy_url_action(self, ctx: ActionContext) -> None:
-        """Copy URL to clipboard"""
-        data = json.loads(ctx.context_data)
-        url = data.get("url", "")
-
+    async def copy_url_action(self, ctx: Context, action_context: ActionContext) -> None:
+        """Copy the YouTube video URL to clipboard."""
+        url = action_context.context_data.get("url", "")
         if not url:
-            await self.api.notify(Context.new(), "Error: No URL found")
+            await self.api.notify(ctx, "Error: Missing video URL")
             return
 
+        system = platform.system()
         try:
-            import subprocess
-            import platform
-
-            system = platform.system()
-            if system == "Darwin":  # macOS
+            if system == "Darwin":
                 subprocess.run(["pbcopy"], input=url.encode(), check=True)
             elif system == "Linux":
                 try:
@@ -150,25 +410,20 @@ class YouTubeSearchPlugin(Plugin):
             elif system == "Windows":
                 subprocess.run(["clip"], input=url.encode(), check=True)
 
-            await self.api.notify(Context.new(), "URL copied to clipboard")
+            await self.api.notify(ctx, "Video URL copied to clipboard")
         except Exception as e:
-            await self.api.notify(Context.new(), f"Error copying URL: {str(e)}")
+            await self.api.notify(ctx, f"Failed to copy URL: {str(e)}")
 
-    async def copy_video_id_action(self, ctx: ActionContext) -> None:
-        """Copy video ID to clipboard"""
-        data = json.loads(ctx.context_data)
-        video_id = data.get("video_id", "")
-
+    async def copy_video_id_action(self, ctx: Context, action_context: ActionContext) -> None:
+        """Copy the YouTube video ID to clipboard."""
+        video_id = action_context.context_data.get("video_id", "")
         if not video_id:
-            await self.api.notify(Context.new(), "Error: No video ID found")
+            await self.api.notify(ctx, "Error: Missing video ID")
             return
 
+        system = platform.system()
         try:
-            import subprocess
-            import platform
-
-            system = platform.system()
-            if system == "Darwin":  # macOS
+            if system == "Darwin":
                 subprocess.run(["pbcopy"], input=video_id.encode(), check=True)
             elif system == "Linux":
                 try:
@@ -178,239 +433,209 @@ class YouTubeSearchPlugin(Plugin):
             elif system == "Windows":
                 subprocess.run(["clip"], input=video_id.encode(), check=True)
 
-            await self.api.notify(Context.new(), f"Video ID copied to clipboard: {video_id}")
+            await self.api.notify(ctx, f"Video ID copied: {video_id}")
         except Exception as e:
-            await self.api.notify(Context.new(), f"Error copying video ID: {str(e)}")
+            await self.api.notify(ctx, f"Failed to copy video ID: {str(e)}")
+
+    def _build_wox_results(self, videos: List[Dict[str, str]], search_term: str) -> List[Result]:
+        """Convert normalized video dictionaries into Wox Result objects."""
+        results: List[Result] = []
+        icon = WoxImage(image_type=WoxImageType.RELATIVE, image_data="image/app.png")
+
+        for video in videos:
+            video_id = video.get("video_id", "")
+            if not video_id:
+                continue
+
+            title = video.get("title", "Untitled")
+            channel = video.get("channel", "")
+            views = video.get("views", "")
+            duration = video.get("duration", "")
+            published = video.get("published", "")
+            description = video.get("description", "")
+            thumbnail_url = video.get("thumbnail", "")
+            video_url = f"https://www.youtube.com/watch?v={video_id}"
+
+            subtitle_parts = [part for part in (channel, views, duration, published) if part]
+            sub_title = " • ".join(subtitle_parts)
+
+            preview_lines = [f"# {title}", ""]
+            if thumbnail_url:
+                preview_lines.append(f"![Thumbnail]({thumbnail_url})")
+                preview_lines.append("")
+            if description:
+                preview_lines.append(description[:500])
+                preview_lines.append("")
+            preview_lines.append(f"**URL:** {video_url}")
+
+            preview_properties: Dict[str, str] = {}
+            if channel:
+                preview_properties["Channel"] = channel
+            if duration:
+                preview_properties["Duration"] = duration
+            if views:
+                preview_properties["Views"] = views
+            if published:
+                preview_properties["Published"] = published
+            preview_properties["Video ID"] = video_id
+
+            preview = WoxPreview(
+                preview_type=WoxPreviewType.MARKDOWN,
+                preview_data="\n".join(preview_lines),
+                preview_properties=preview_properties,
+            )
+
+            action_context_data = {
+                "url": video_url,
+                "video_id": video_id,
+                "title": title,
+            }
+            actions = [
+                ResultAction(
+                    name="Open in Browser",
+                    action=self.open_in_browser_action,
+                    is_default=True,
+                    context_data=action_context_data,
+                ),
+                ResultAction(
+                    name="Copy URL",
+                    action=self.copy_url_action,
+                    context_data=action_context_data,
+                ),
+                ResultAction(
+                    name="Copy Video ID",
+                    action=self.copy_video_id_action,
+                    context_data=action_context_data,
+                ),
+            ]
+
+            results.append(
+                Result(
+                    title=title,
+                    sub_title=sub_title,
+                    icon=icon,
+                    preview=preview,
+                    actions=actions,
+                )
+            )
+
+        if not results:
+            results.append(
+                Result(
+                    title="No videos found",
+                    sub_title=f"No YouTube videos found for: {search_term}",
+                    icon=icon,
+                )
+            )
+        return results
 
     async def query(self, ctx: Context, query: Query) -> List[Result]:
-        """Search YouTube videos using YouTube Data API"""
-        results: List[Result] = []
         search_term = query.search.strip() if query.search else ""
+        icon = WoxImage(image_type=WoxImageType.RELATIVE, image_data="image/app.png")
 
-        # Return empty results if search term is empty
         if not search_term:
-            return results
+            return []
 
-        # Check if API key is configured
-        if not self.youtube_api_key:
-            results.append(
+        # Enforce minimum query length to avoid wasted requests/quota on 1-char typing
+        if len(search_term) < MIN_QUERY_LENGTH:
+            return [
                 Result(
-                    title="YouTube API key not configured",
-                    sub_title="Please set your YouTube Data API key in plugin settings",
-                    icon=WoxImage(
-                        image_type=WoxImageType.RELATIVE,
-                        image_data="image/app.png",
-                    ),
+                    title=f"Type at least {MIN_QUERY_LENGTH} characters to search YouTube",
+                    sub_title="Minimizes unnecessary searches and protects YouTube API quota",
+                    icon=icon,
                 )
-            )
-            return results
+            ]
 
-        try:
-            # Build search parameters
-            params = self._build_search_params(search_term, "video", "relevance", self.max_results)
+        normalized_query = search_term.lower()
 
-            # Make API request
-            base_url = "https://www.googleapis.com/youtube/v3/search"
-            response = await self.http_client.get(base_url, params=params)
-            response.raise_for_status()
-            data = response.json()
+        # Check in-memory TTL cache first
+        cached = self._get_cached_results(normalized_query)
+        if cached is not None:
+            return self._build_wox_results(cached, search_term)
 
-            # Parse results
-            items = data.get("items", [])
+        now = time.monotonic()
+        use_data_api = self.search_mode == "data_api" or (
+            self.search_mode == "auto" and bool(self.api_key) and now >= self._data_api_disabled_until
+        )
 
-            if not items:
-                results.append(
+        # If data_api mode is explicitly forced without a key, inform user
+        if self.search_mode == "data_api" and not self.api_key:
+            return [
+                Result(
+                    title="YouTube API Key not configured",
+                    sub_title="Set youtube_api_key or switch search_mode to 'auto'/'unofficial' for keyless search",
+                    icon=icon,
+                )
+            ]
+
+        videos: Optional[List[Dict[str, str]]] = None
+
+        if use_data_api:
+            # Rate limit Data API calls strictly to protect daily quota
+            if now - self._last_data_api_request_at < DATA_API_MIN_INTERVAL_SECONDS:
+                if self.search_mode == "data_api":
+                    return [
+                        Result(
+                            title="Search rate-limited to protect YouTube API quota",
+                            sub_title="Please pause briefly before searching again",
+                            icon=icon,
+                        )
+                    ]
+                # In auto mode, fall back to keyless search instead of burning Data API quota
+                use_data_api = False
+
+        if use_data_api:
+            self._last_data_api_request_at = now
+            try:
+                videos = await self._search_youtube_data_api(search_term)
+            except QuotaExceededError as e:
+                self._data_api_disabled_until = time.monotonic() + DATA_API_QUOTA_COOLDOWN_SECONDS
+                if self.search_mode == "data_api":
+                    return [
+                        Result(
+                            title="YouTube Data API quota exceeded",
+                            sub_title=f"{str(e)} (switch search_mode to 'auto' or 'unofficial' to search without quota)",
+                            icon=icon,
+                        )
+                    ]
+                # Automatic fallback to keyless unofficial search
+                videos = None
+            except Exception as e:
+                if self.search_mode == "data_api":
+                    return [
+                        Result(
+                            title="YouTube Data API error",
+                            sub_title=str(e),
+                            icon=icon,
+                        )
+                    ]
+                videos = None
+
+        # Keyless unofficial search (default when no API key, in 'unofficial' mode, or fallback on quota error)
+        if videos is None:
+            now = time.monotonic()
+            if now - self._last_unofficial_request_at < UNOFFICIAL_MIN_INTERVAL_SECONDS:
+                return [
                     Result(
-                        title="No videos found",
-                        sub_title=f"No results for: {search_term}",
-                        icon=WoxImage(
-                            image_type=WoxImageType.RELATIVE,
-                            image_data="image/app.png",
-                        ),
+                        title="Searching too fast...",
+                        sub_title="Please wait a moment before issuing another search",
+                        icon=icon,
                     )
-                )
-                return results
-
-            # Extract video IDs for detailed information
-            video_ids = []
-            for item in items:
-                if item.get("id", {}).get("videoId"):
-                    video_ids.append(item["id"]["videoId"])
-
-            # Get detailed video information if we have video IDs
-            video_details = {}
-            if video_ids:
-                details_params = {"part": "snippet,statistics,contentDetails", "id": ",".join(video_ids), "key": self.youtube_api_key}
-
-                details_response = await self.http_client.get("https://www.googleapis.com/youtube/v3/videos", params=details_params)
-                details_response.raise_for_status()
-                details_data = details_response.json()
-
-                # Create mapping of video ID to details
-                for detail_item in details_data.get("items", []):
-                    video_id = detail_item.get("id")
-                    if video_id:
-                        video_details[video_id] = detail_item
-
-            # Process search results
-            for item in items:
-                snippet = item.get("snippet", {})
-                video_id = item.get("id", {}).get("videoId")
-
-                if not video_id:
-                    continue
-
-                # Basic information from search results
-                title = snippet.get("title", "No Title")
-                channel_title = snippet.get("channelTitle", "Unknown Channel")
-                description = snippet.get("description", "")
-                publish_date = snippet.get("publishedAt", "")
-
-                # Format publish date
-                if publish_date:
-                    try:
-                        # Extract just the date part (YYYY-MM-DD)
-                        publish_date = publish_date.split("T")[0]
-                    except Exception:
-                        pass
-
-                # Get detailed information
-                details = video_details.get(video_id, {})
-                statistics = details.get("statistics", {})
-                content_details = details.get("contentDetails", {})
-
-                # Extract statistics
-                view_count = int(statistics.get("viewCount", 0))
-                duration_str = content_details.get("duration", "")
-
-                # Parse and format duration
-                duration_formatted = ""
-                if duration_str:
-                    duration = self._parse_duration_iso8601(duration_str)
-                    if duration:
-                        duration_formatted = self._format_duration(duration)
-
-                # Format view count
-                view_count_formatted = self._format_number_human_readable(view_count)
-
-                # Build subtitle
-                subtitle_parts = []
-                if channel_title:
-                    subtitle_parts.append(f"Channel: {channel_title}")
-                if duration_formatted:
-                    subtitle_parts.append(f"Duration: {duration_formatted}")
-                if view_count_formatted:
-                    subtitle_parts.append(f"Views: {view_count_formatted}")
-                if publish_date:
-                    subtitle_parts.append(f"Published: {publish_date}")
-
-                sub_title = " | ".join(subtitle_parts)
-
-                # Build actions
-                video_url = f"https://www.youtube.com/watch?v={video_id}"
-
-                actions = [
-                    ResultAction(
-                        name="Open in browser",
-                        action=self.open_in_browser_action,
-                        is_default=True,
-                    ),
-                    ResultAction(
-                        name="Copy URL",
-                        action=self.copy_url_action,
-                    ),
-                    ResultAction(
-                        name="Copy video ID",
-                        action=self.copy_video_id_action,
-                    ),
+                ]
+            self._last_unofficial_request_at = now
+            try:
+                videos = await self.unofficial_searcher.search(search_term, max_results=self.max_results)
+            except Exception as e:
+                return [
+                    Result(
+                        title="YouTube search error",
+                        sub_title=str(e),
+                        icon=icon,
+                    )
                 ]
 
-                # Build preview properties
-                preview_properties = {
-                    "Channel": channel_title,
-                    "Video ID": video_id,
-                    "URL": video_url,
-                }
-
-                if duration_formatted:
-                    preview_properties["Duration"] = duration_formatted
-
-                if view_count_formatted:
-                    preview_properties["Views"] = view_count_formatted
-
-                if publish_date:
-                    preview_properties["Published"] = publish_date
-
-                # Create result
-                results.append(
-                    Result(
-                        title=title,
-                        sub_title=sub_title,
-                        icon=WoxImage(
-                            image_type=WoxImageType.RELATIVE,
-                            image_data="image/app.png",
-                        ),
-                        preview=WoxPreview(
-                            preview_type=WoxPreviewType.TEXT,
-                            preview_data=description if description else title,
-                            preview_properties=preview_properties,
-                        ),
-                        context_data=json.dumps(
-                            {
-                                "url": video_url,
-                                "video_id": video_id,
-                                "title": title,
-                                "channel": channel_title,
-                                "description": description,
-                            }
-                        ),
-                        actions=actions,
-                    )
-                )
-
-            # If no results found
-            if not results:
-                results.append(
-                    Result(
-                        title="No videos found",
-                        sub_title=f"No results for: {search_term}",
-                        icon=WoxImage(
-                            image_type=WoxImageType.RELATIVE,
-                            image_data="image/app.png",
-                        ),
-                    )
-                )
-
-        except httpx.HTTPError as e:
-            error_msg = f"YouTube API error: {str(e)}"
-            if "401" in str(e):
-                error_msg = "Invalid YouTube API key. Please check your configuration."
-            elif "403" in str(e):
-                error_msg = "YouTube API quota exceeded or access denied."
-
-            results.append(
-                Result(
-                    title="YouTube API Error",
-                    sub_title=error_msg,
-                    icon=WoxImage(
-                        image_type=WoxImageType.RELATIVE,
-                        image_data="image/app.png",
-                    ),
-                )
-            )
-        except Exception as e:
-            results.append(
-                Result(
-                    title="Error searching YouTube",
-                    sub_title=f"Error: {str(e)}",
-                    icon=WoxImage(
-                        image_type=WoxImageType.RELATIVE,
-                        image_data="image/app.png",
-                    ),
-                )
-            )
-
-        return results
+        self._set_cached_results(normalized_query, videos)
+        return self._build_wox_results(videos, search_term)
 
 
 plugin = YouTubeSearchPlugin()

@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -60,6 +61,8 @@ class TestYouTubeSearchPlugin(unittest.IsolatedAsyncioTestCase):
 
         api.get_setting = AsyncMock(side_effect=fake_get_setting)
         await plugin.init(Context.new(), PluginInitParams(api=api, plugin_directory="/tmp"))
+        plugin.unofficial_debounce_seconds = 0.02
+        plugin.data_api_debounce_seconds = 0.02
         return plugin
 
     async def test_min_query_length_blocks_short_queries(self) -> None:
@@ -73,6 +76,27 @@ class TestYouTubeSearchPlugin(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(results), 1)
         self.assertIn("at least 2 characters", results[0].title)
+
+    async def test_rapid_typing_debounces_and_runs_only_latest_query(self) -> None:
+        plugin = await self._init_plugin(api_key="", search_mode="auto")
+        plugin.unofficial_debounce_seconds = 0.05
+        parsed_videos = YouTubeUnofficialSearcher.parse_search_data(SAMPLE_INNERTUBE_RESPONSE, max_results=8)
+
+        q1 = MagicMock(spec=Query)
+        q1.search = "py"
+        q2 = MagicMock(spec=Query)
+        q2.search = "python"
+
+        with patch.object(plugin.unofficial_searcher, "search", new_callable=AsyncMock, return_value=parsed_videos) as mock_search:
+            t1 = asyncio.create_task(plugin.query(Context.new(), q1))
+            await asyncio.sleep(0.01)
+            t2 = asyncio.create_task(plugin.query(Context.new(), q2))
+            res1, res2 = await asyncio.gather(t1, t2)
+            mock_search.assert_awaited_once_with("python", max_results=plugin.max_results)
+
+        self.assertEqual(res1, [])
+        self.assertEqual(len(res2), 1)
+        self.assertEqual(res2[0].title, "Python Async Tutorial")
 
     async def test_keyless_unofficial_search_and_wox_0_0_97_actions(self) -> None:
         plugin = await self._init_plugin(api_key="", search_mode="auto")

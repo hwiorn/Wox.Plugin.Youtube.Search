@@ -1,3 +1,4 @@
+import asyncio
 from collections import OrderedDict
 from datetime import datetime
 import json
@@ -42,8 +43,10 @@ INNERTUBE_CLIENT_CONTEXT = {
 MIN_QUERY_LENGTH = 2
 CACHE_TTL_SECONDS = 300.0
 CACHE_MAX_SIZE = 64
+UNOFFICIAL_DEBOUNCE_SECONDS = 0.35
+DATA_API_DEBOUNCE_SECONDS = 0.6
 DATA_API_MIN_INTERVAL_SECONDS = 1.5
-UNOFFICIAL_MIN_INTERVAL_SECONDS = 0.5
+UNOFFICIAL_MIN_INTERVAL_SECONDS = 0.4
 DATA_API_QUOTA_COOLDOWN_SECONDS = 3600.0
 DEFAULT_MAX_RESULTS = 8
 
@@ -204,8 +207,11 @@ class YouTubeSearchPlugin(Plugin):
     api_key: str
     search_mode: str
     max_results: int
+    unofficial_debounce_seconds: float
+    data_api_debounce_seconds: float
     unofficial_searcher: YouTubeUnofficialSearcher
     _cache: "OrderedDict[str, Tuple[float, List[Dict[str, str]]]]"
+    _query_seq: int
     _last_data_api_request_at: float
     _last_unofficial_request_at: float
     _data_api_disabled_until: float
@@ -215,8 +221,11 @@ class YouTubeSearchPlugin(Plugin):
         self.api_key = ""
         self.search_mode = "auto"
         self.max_results = DEFAULT_MAX_RESULTS
+        self.unofficial_debounce_seconds = UNOFFICIAL_DEBOUNCE_SECONDS
+        self.data_api_debounce_seconds = DATA_API_DEBOUNCE_SECONDS
         self.unofficial_searcher = YouTubeUnofficialSearcher(timeout=10.0)
         self._cache = OrderedDict()
+        self._query_seq = 0
         self._last_data_api_request_at = 0.0
         self._last_unofficial_request_at = 0.0
         self._data_api_disabled_until = 0.0
@@ -255,6 +264,24 @@ class YouTubeSearchPlugin(Plugin):
         self._cache.move_to_end(normalized_query)
         while len(self._cache) > CACHE_MAX_SIZE:
             self._cache.popitem(last=False)
+
+    async def _wait_for_turn(self, my_seq: int, debounce_seconds: float, last_request_at: float, min_interval: float) -> bool:
+        """Debounce rapid typing and respect minimum request spacing without returning an error.
+
+        Returns True if this query is still the latest and should proceed, False if superseded.
+        """
+        if debounce_seconds > 0:
+            await asyncio.sleep(debounce_seconds)
+            if self._query_seq != my_seq:
+                return False
+
+        elapsed = time.monotonic() - last_request_at
+        if elapsed < min_interval:
+            await asyncio.sleep(min_interval - elapsed)
+            if self._query_seq != my_seq:
+                return False
+
+        return True
 
     def _format_duration(self, duration: str) -> str:
         """Convert ISO 8601 duration (PT1H2M10S) to readable format (1:02:10)."""
@@ -553,11 +580,6 @@ class YouTubeSearchPlugin(Plugin):
         if cached is not None:
             return self._build_wox_results(cached, search_term)
 
-        now = time.monotonic()
-        use_data_api = self.search_mode == "data_api" or (
-            self.search_mode == "auto" and bool(self.api_key) and now >= self._data_api_disabled_until
-        )
-
         # If data_api mode is explicitly forced without a key, inform user
         if self.search_mode == "data_api" and not self.api_key:
             return [
@@ -568,24 +590,33 @@ class YouTubeSearchPlugin(Plugin):
                 )
             ]
 
+        self._query_seq += 1
+        my_seq = self._query_seq
+
+        now = time.monotonic()
+        use_data_api = self.search_mode == "data_api" or (
+            self.search_mode == "auto" and bool(self.api_key) and now >= self._data_api_disabled_until
+        )
+
+        # Latest-query-wins async debounce so rapid typing never triggers intermediate requests
+        should_proceed = await self._wait_for_turn(
+            my_seq=my_seq,
+            debounce_seconds=self.data_api_debounce_seconds if use_data_api else self.unofficial_debounce_seconds,
+            last_request_at=self._last_data_api_request_at if use_data_api else self._last_unofficial_request_at,
+            min_interval=DATA_API_MIN_INTERVAL_SECONDS if use_data_api else UNOFFICIAL_MIN_INTERVAL_SECONDS,
+        )
+        if not should_proceed:
+            return []
+
+        # Re-check cache after debounce wait in case another request populated it
+        cached = self._get_cached_results(normalized_query)
+        if cached is not None:
+            return self._build_wox_results(cached, search_term)
+
         videos: Optional[List[Dict[str, str]]] = None
 
         if use_data_api:
-            # Rate limit Data API calls strictly to protect daily quota
-            if now - self._last_data_api_request_at < DATA_API_MIN_INTERVAL_SECONDS:
-                if self.search_mode == "data_api":
-                    return [
-                        Result(
-                            title="Search rate-limited to protect YouTube API quota",
-                            sub_title="Please pause briefly before searching again",
-                            icon=icon,
-                        )
-                    ]
-                # In auto mode, fall back to keyless search instead of burning Data API quota
-                use_data_api = False
-
-        if use_data_api:
-            self._last_data_api_request_at = now
+            self._last_data_api_request_at = time.monotonic()
             try:
                 videos = await self._search_youtube_data_api(search_term)
             except QuotaExceededError as e:
@@ -613,16 +644,7 @@ class YouTubeSearchPlugin(Plugin):
 
         # Keyless unofficial search (default when no API key, in 'unofficial' mode, or fallback on quota error)
         if videos is None:
-            now = time.monotonic()
-            if now - self._last_unofficial_request_at < UNOFFICIAL_MIN_INTERVAL_SECONDS:
-                return [
-                    Result(
-                        title="Searching too fast...",
-                        sub_title="Please wait a moment before issuing another search",
-                        icon=icon,
-                    )
-                ]
-            self._last_unofficial_request_at = now
+            self._last_unofficial_request_at = time.monotonic()
             try:
                 videos = await self.unofficial_searcher.search(search_term, max_results=self.max_results)
             except Exception as e:
@@ -635,6 +657,8 @@ class YouTubeSearchPlugin(Plugin):
                 ]
 
         self._set_cached_results(normalized_query, videos)
+        if self._query_seq != my_seq:
+            return []
         return self._build_wox_results(videos, search_term)
 
 
